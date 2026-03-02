@@ -154,7 +154,7 @@ def clean_conversion_output_df(
     if col_codigo_padre:
         df[col_codigo_padre] = df[col_codigo_padre].apply(lambda v: fix_code_blank(v, existing_padre))
 
-    # ===== LIMPIEZA DE PRECIOS - CORREGIDA =====
+    # Numéricos + reglas
     def _is_blank_raw(v) -> bool:
         return v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() == ""
 
@@ -168,29 +168,24 @@ def clean_conversion_output_df(
     if col_stock_min:
         df[col_stock_min] = df[col_stock_min].apply(to_number)
 
-    # PRECIO COSTO: solo corregir si es negativo o vacío
     if col_pcost:
         df[col_pcost] = df[col_pcost].apply(to_number)
         if pc_was_blank is not None:
-            df.loc[pc_was_blank, col_pcost] = 0.0  # Vacío → 0
-        df.loc[df[col_pcost].isna(), col_pcost] = 0.0  # NaN → 0
-        df.loc[df[col_pcost] < 0, col_pcost] = 0.0  # Negativo → 0
-        # Números positivos (0.1, 0.50, 10.5) se MANTIENEN
+            df.loc[pc_was_blank, col_pcost] = 0.0
+        df.loc[df[col_pcost].isna(), col_pcost] = 0.0
+        df.loc[df[col_pcost] < 0, col_pcost] = 0.0
 
-    # PRECIO VENTA: corregir si es negativo, vacío, o menor/igual al costo
     if col_pventa:
         df[col_pventa] = df[col_pventa].apply(to_number)
         if pv_was_blank is not None:
-            df.loc[pv_was_blank, col_pventa] = 1.0  # Vacío → 1
-        df.loc[df[col_pventa].isna(), col_pventa] = 1.0  # NaN → 1
-        df.loc[df[col_pventa] < 0, col_pventa] = 1.0  # Negativo → 1
-        # NO forzar números entre 0 y 1 (0.1, 0.50, 0.80) a 1 todavía
+            df.loc[pv_was_blank, col_pventa] = 1.0
+        df.loc[df[col_pventa].isna(), col_pventa] = 1.0
+        df.loc[df[col_pventa] < 1, col_pventa] = 1.0
 
-    # Validar pv <= pc (después de limpieza básica)
-    if col_pcost and col_pventa:
-        # Solo corregir si venta es menor o igual al costo (sin importar si estaba vacía o no)
-        mask_pv_menor_pc = (df[col_pventa] <= df[col_pcost]) & df[col_pcost].notna() & df[col_pventa].notna()
-        df.loc[mask_pv_menor_pc, col_pventa] = 1.0
+    # pv > pc SOLO si la venta NO estaba vacía
+    if col_pcost and col_pventa and (pv_was_blank is not None):
+        must_fix = (~pv_was_blank) & (df[col_pventa] <= df[col_pcost])
+        df.loc[must_fix, col_pventa] = df.loc[must_fix, col_pcost] + 1.0
 
     # IGV (SIEMPRE se aplica si los toggles están activos)
     if apply_igv_cost and col_pcost:
@@ -302,36 +297,20 @@ def build_conversion_qa_excel_bytes(
             corrected.at[i, col_stock] = 0.0
             push_error(i, codigo, col_stock, st, "STOCK NEGATIVO", 0.0, "Stock no puede ser negativo. Se ajustó a 0.")
 
-        # ===== REGLAS CORREGIDAS PARA PRECIO COSTO =====
-        if col_pcost:
-            if pc < 0:  # Negativo
-                ok = False
-                corrected.at[i, col_pcost] = 0.0
-                push_error(i, codigo, col_pcost, pc, "PRECIO COSTO NEGATIVO", 0.0, "Costo negativo. Se ajustó a 0.")
-            elif pd.isna(cleaned.at[i, col_pcost]) or str(cleaned.at[i, col_pcost]).strip() == "":  # Vacío
-                ok = False
-                corrected.at[i, col_pcost] = 0.0
-                push_error(i, codigo, col_pcost, "", "PRECIO COSTO VACÍO", 0.0, "Costo vacío. Se ajustó a 0.")
-            # Si es número válido (0.1, 0.50, 10.5, etc.), se MANTIENE - NO HACER NADA
+        if col_pcost and pc < 0:
+            ok = False
+            corrected.at[i, col_pcost] = 0.0
+            push_error(i, codigo, col_pcost, pc, "PRECIO COSTO < 0", 0.0, "Costo mínimo 0. Se ajustó a 0.")
 
-        # ===== REGLAS CORREGIDAS PARA PRECIO VENTA =====
-        if col_pventa:
-            if pv < 0:  # Negativo
-                ok = False
-                corrected.at[i, col_pventa] = 1.0
-                push_error(i, codigo, col_pventa, pv, "PRECIO VENTA NEGATIVO", 1.0, "Venta negativa. Se ajustó a 1.")
-            elif pd.isna(cleaned.at[i, col_pventa]) or str(cleaned.at[i, col_pventa]).strip() == "":  # Vacío
-                ok = False
-                corrected.at[i, col_pventa] = 1.0
-                push_error(i, codigo, col_pventa, "", "PRECIO VENTA VACÍO", 1.0, "Venta vacía. Se ajustó a 1.")
-            else:
-                # Verificar si es menor o igual al precio costo
-                pc_corregido = float(corrected.at[i, col_pcost]) if col_pcost else 0.0
-                if pv <= pc_corregido:  # Menor o igual al costo
-                    ok = False
-                    corrected.at[i, col_pventa] = 1.0
-                    push_error(i, codigo, col_pventa, pv, f"PRECIO VENTA ({pv}) <= PRECIO COSTO ({pc_corregido})", 1.0, "Venta debe ser mayor que costo. Se ajustó a 1.")
-                # Si es mayor que el costo y positivo, se MANTIENE (0.1, 0.50, etc.) - NO HACER NADA
+        if col_pventa and pv < 1:
+            ok = False
+            corrected.at[i, col_pventa] = 1.0
+            push_error(i, codigo, col_pventa, pv, "PRECIO VENTA < 1", 1.0, "Venta mínima 1. Se ajustó a 1.")
+
+        # validación
+        if col_pcost and col_pventa and pv <= pc:
+            ok = False
+            push_error(i, codigo, col_pventa, pv, "PRECIO VENTA <= PRECIO COSTO", pv, "Regla: venta > costo.")
 
         ok_mask.append(ok)
 
