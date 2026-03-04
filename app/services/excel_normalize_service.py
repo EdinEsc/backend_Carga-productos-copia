@@ -1,48 +1,15 @@
+
+# app/services/excel_normalize_service.py
+
 import io
 import pandas as pd
 from typing import Optional, Tuple
 from .excel_cleaners import (
     normalize_text_value, clean_alnum_spaces, clean_category_value,
     clean_unit_value, clean_product_code, is_valid_product_code,
-    generate_unique_code, to_number, _find_col, _is_null, _json_safe,
-    process_product_code, IGV_FACTOR, ROW_ID_COL_DEFAULT
+    generate_unique_code, to_number, _find_col, _is_null, _drop_all_empty_rows,
+    IGV_FACTOR, ROW_ID_COL_DEFAULT, process_product_code
 )
-
-def build_duplicate_groups(df: pd.DataFrame, col_nombre: str) -> list[dict]:
-    mask = df[col_nombre].astype(str).str.strip().ne("") & df[col_nombre].duplicated(keep=False)
-    dups = df.loc[mask].copy()
-    if dups.empty:
-        return []
-
-    groups = []
-    for name, g in dups.groupby(col_nombre, sort=True):
-        raw_rows = g.to_dict(orient="records")
-        rows = [{k: _json_safe(v) for k, v in r.items()} for r in raw_rows]
-        groups.append({"key": str(name), "count": int(len(rows)), "rows": rows})
-    return groups
-
-
-def build_duplicate_groups_with_row_id(
-    df: pd.DataFrame,
-    col_nombre: str,
-    row_id_col: str = ROW_ID_COL_DEFAULT,
-) -> list[dict]:
-    if col_nombre not in df.columns or row_id_col not in df.columns:
-        return []
-
-    s = df[col_nombre].astype(str).str.strip()
-    mask = s.ne("") & df[col_nombre].duplicated(keep=False)
-    dups = df.loc[mask].copy()
-    if dups.empty:
-        return []
-
-    groups = []
-    for name, g in dups.groupby(col_nombre, sort=True):
-        raw_rows = g.to_dict(orient="records")
-        rows = [{k: _json_safe(v) for k, v in r.items()} for r in raw_rows]
-        groups.append({"key": str(name), "count": int(len(rows)), "rows": rows})
-    return groups
-
 
 # ============================================================
 # NORMALIZACIÓN A DF (para /excel/analyze) - CARGA NORMAL
@@ -68,13 +35,16 @@ def normalize_to_dataframe(
     col_marca = _find_col(df, "MARCA")
     col_modelo = _find_col(df, "MODELO")
     col_porcentaje = _find_col(df, "PORCENTAJE") or _find_col(df, "PORCENTAJE COSTO")
+    col_codigo_padre = _find_col(df, "CODIGO PADRE")
+    col_codigo_alterno = _find_col(df, "CODIGO ALTERNO")
+    col_almacenable = _find_col(df, "ALMACENABLE")
 
     for c in df.columns:
         if df[c].dtype == "object":
             df[c] = df[c].apply(normalize_text_value)
 
     if col_nombre:
-        df[col_nombre] = df[col_nombre].apply(clean_alnum_spaces)
+        df[col_nombre] = df[col_nombre].apply(lambda x: str(x).upper() if pd.notna(x) else "")
     if col_desc:
         df[col_desc] = df[col_desc].apply(clean_alnum_spaces)
     if col_cat:
@@ -102,19 +72,58 @@ def normalize_to_dataframe(
         col_modelo = "__MODELO__"
         df[col_modelo] = "S/M"
 
-    existing = set()
+    # Procesar códigos usando process_product_code
+    existing_codigo = set()
     codes_fixed = 0
+    codigos_info = []
 
-    def fix_code(v):
+    def procesar_codigo_con_registro(v, row_idx):
         nonlocal codes_fixed
-        resultado = process_product_code(v, existing)
+        resultado = process_product_code(v, existing_codigo, row_idx)
+        
         if resultado["es_generico"]:
             codes_fixed += 1
+        
+        codigos_info.append({
+            "fila": row_idx + 5,
+            "original": resultado["codigo_original"],
+            "final": resultado["codigo_final"],
+            "es_generico": resultado["es_generico"],
+            "razon": resultado["razon"]
+        })
+        
         return resultado["codigo_final"]
 
     if col_codigo:
-        df[col_codigo] = df[col_codigo].apply(fix_code)
+        df[col_codigo] = [procesar_codigo_con_registro(v, i) for i, v in enumerate(df[col_codigo])]
 
+    # Código padre y alterno
+    if col_codigo_padre:
+        df[col_codigo_padre] = df[col_codigo_padre].apply(lambda x: clean_product_code(x) if pd.notna(x) else "")
+    
+    if col_codigo_alterno:
+        df[col_codigo_alterno] = df[col_codigo_alterno].apply(lambda x: clean_product_code(x) if pd.notna(x) else "")
+
+    # PORCENTAJE ahora SIEMPRE 18
+    porcentaje_default = 18.0
+    if col_porcentaje:
+        df[col_porcentaje] = df[col_porcentaje].apply(to_number).apply(
+            lambda x: porcentaje_default if _is_null(x) or x <= 0 else x
+        )
+    else:
+        col_porcentaje = "__PORCENTAJE__"
+        df[col_porcentaje] = porcentaje_default
+
+    # ALMACENABLE
+    if col_almacenable:
+        df[col_almacenable] = df[col_almacenable].apply(
+            lambda x: "SI" if str(x).upper() in ["SI", "S", "YES", "Y", "1", "TRUE"] else "NO"
+        )
+    else:
+        col_almacenable = "__ALMACENABLE__"
+        df[col_almacenable] = "SI"
+
+    # Numéricos
     if col_pcost:
         df[col_pcost] = df[col_pcost].apply(to_number).apply(lambda x: 0.0 if _is_null(x) else x)
     else:
@@ -142,14 +151,6 @@ def normalize_to_dataframe(
         col_cat = "__CAT__"
         df[col_cat] = "SIN CATEGORIA"
 
-    if col_porcentaje:
-        df[col_porcentaje] = df[col_porcentaje].apply(to_number).apply(
-            lambda x: 18.0 if _is_null(x) or x <= 0 else x
-        )
-    else:
-        col_porcentaje = "__PORCENTAJE__"
-        df[col_porcentaje] = 18.0
-
     if round_numeric is not None:
         num_cols = df.select_dtypes(include=["number"]).columns
         df[num_cols] = df[num_cols].round(round_numeric)
@@ -167,9 +168,16 @@ def normalize_to_dataframe(
         "col_marca": col_marca,
         "col_modelo": col_modelo,
         "col_porcentaje": col_porcentaje,
+        "col_codigo_padre": col_codigo_padre,
+        "col_codigo_alterno": col_codigo_alterno,
+        "col_almacenable": col_almacenable,
     }
 
-    stats = {"rows_before": int(before_rows), "codes_fixed": int(codes_fixed)}
+    stats = {
+        "rows_before": int(before_rows), 
+        "codes_fixed": int(codes_fixed),
+        "codigos_info": codigos_info
+    }
     return df, meta, stats
 
 
@@ -183,6 +191,7 @@ def normalize_excel_bytes(
     apply_igv_cost: bool = False,
     apply_igv_sale: bool = False,
     tienda_nombre: str = "Tienda1",
+    warehouse_id: Optional[int] = None,
 ) -> Tuple[bytes, dict]:
     ROW_ID_COL = ROW_ID_COL_DEFAULT
 
@@ -256,33 +265,21 @@ def normalize_excel_bytes(
         col_porcentaje = "__PORCENTAJE__"
         df[col_porcentaje] = porcentaje_default
 
-    # ===== FILTRO DE SELECCIÓN UNIFICADO (NOMBRE + CÓDIGO) =====
+    # ===== FILTRO DE SELECCIÓN - CORREGIDO =====
     if selected_row_ids is not None and len(selected_row_ids) > 0:
         wanted = set(int(x) for x in selected_row_ids)
         
-        # Identificar TODAS las filas duplicadas (por nombre o código)
-        all_duplicate_ids = set()
-        
-        # Duplicados por NOMBRE
-        if col_nombre:
-            dup_nombre_mask = df[col_nombre].astype(str).str.strip().ne("") & df[col_nombre].duplicated(keep=False)
-            all_duplicate_ids.update(df.loc[dup_nombre_mask, ROW_ID_COL].astype(int).tolist())
-        
-        # Duplicados por CÓDIGO
-        if col_codigo:
-            dup_codigo_mask = df[col_codigo].astype(str).str.strip().ne("") & df[col_codigo].duplicated(keep=False)
-            all_duplicate_ids.update(df.loc[dup_codigo_mask, ROW_ID_COL].astype(int).tolist())
-        
-        # Regla: 
-        # - Si la fila NO está en duplicados → mantenerla
-        # - Si la fila está en duplicados → mantenerla SOLO si está en wanted
-        keep_mask = (~df[ROW_ID_COL].isin(all_duplicate_ids)) | (df[ROW_ID_COL].isin(wanted))
+        # 🔥 IMPORTANTE: Cuando hay selected_row_ids, SOLO mantener esas filas
+        # El usuario ya eligió qué filas mantener
+        keep_mask = df[ROW_ID_COL].isin(wanted)
         df = df.loc[keep_mask].copy().reset_index(drop=True)
+        
+        print(f"✅ [BACKEND] Filas seleccionadas: {len(df)} de {before_rows}")
 
-    # Códigos: NUEVA VERSIÓN CON REGISTRO DE ESTADO
+    # Códigos: usar process_product_code
     existing_codigo = set()
     codes_fixed = 0
-    codigos_info = []  # Para tracking en frontend
+    codigos_info = []
 
     def procesar_codigo_con_registro(v, row_idx):
         nonlocal codes_fixed
@@ -291,9 +288,8 @@ def normalize_excel_bytes(
         if resultado["es_generico"]:
             codes_fixed += 1
         
-        # Guardar info para frontend/Excel
         codigos_info.append({
-            "fila": row_idx + 5,  # +5 por el header
+            "fila": row_idx + 5,
             "original": resultado["codigo_original"],
             "final": resultado["codigo_final"],
             "es_generico": resultado["es_generico"],
@@ -305,21 +301,21 @@ def normalize_excel_bytes(
     if col_codigo:
         df[col_codigo] = [procesar_codigo_con_registro(v, i) for i, v in enumerate(df[col_codigo])]
 
-    def fix_code_blank_factory():
-        seen = set()
-
-        def _fix(v):
-            c = clean_product_code(v)
-            if is_valid_product_code(c) and c not in seen:
-                seen.add(c)
-                return c
-            return ""
-
-        return _fix
-
-
+    # Código padre y alterno
     if col_codigo_padre:
-        df[col_codigo_padre] = df[col_codigo_padre].apply(fix_code_blank_factory())
+        df[col_codigo_padre] = df[col_codigo_padre].apply(lambda x: clean_product_code(x) if pd.notna(x) else "")
+
+    if col_codigo_alterno:
+        df[col_codigo_alterno] = df[col_codigo_alterno].apply(lambda x: clean_product_code(x) if pd.notna(x) else "")
+
+    # ALMACENABLE
+    if col_almacenable:
+        df[col_almacenable] = df[col_almacenable].apply(
+            lambda x: "SI" if str(x).upper() in ["SI", "S", "YES", "Y", "1", "TRUE"] else "NO"
+        )
+    else:
+        col_almacenable = "__ALMACENABLE__"
+        df[col_almacenable] = "SI"
 
     # Numéricos + defaults
     if col_pcost:
@@ -349,14 +345,6 @@ def normalize_excel_bytes(
         col_cat = "__CAT__"
         df[col_cat] = "SIN CATEGORIA"
 
-    if col_almacenable:
-        df[col_almacenable] = df[col_almacenable].apply(
-            lambda x: "SI" if str(x).upper() in ["SI", "S", "YES", "Y", "1", "TRUE"] else "NO"
-        )
-    else:
-        col_almacenable = "__ALMACENABLE__"
-        df[col_almacenable] = "SI"
-
     # APLICAR IGV A TODOS LOS DATOS ANTES DE LA AUDITORÍA
     df_con_igv = df.copy()
     
@@ -366,7 +354,7 @@ def normalize_excel_bytes(
     if apply_igv_sale and col_pventa:
         df_con_igv[col_pventa] = df_con_igv[col_pventa].apply(lambda x: x * IGV_FACTOR if not _is_null(x) else x)
 
-    # 🔴 REDONDEAR AQUÍ DESPUÉS DE IGV Y ANTES DE AUDITORÍA 🔴
+    # 🔴 REDONDEAR AQUÍ DESPUÉS DE IGV
     if round_numeric is not None:
         num_cols = df_con_igv.select_dtypes(include=["number"]).columns
         df_con_igv[num_cols] = df_con_igv[num_cols].round(round_numeric)
@@ -420,34 +408,31 @@ def normalize_excel_bytes(
             corrected.at[i, col_stock] = 0.0
             push_error(i, codigo, col_stock, st, "STOCK NEGATIVO", 0.0, "Stock no puede ser negativo. Se ajustó a 0.")
 
-        # ===== REGLAS CORREGIDAS PARA PRECIO COSTO =====
-        if pc < 0:  # Negativo
+        # ===== REGLAS PARA PRECIO COSTO =====
+        if pc < 0:
             ok = False
             corrected.at[i, col_pcost] = 0.0
             push_error(i, codigo, col_pcost, pc, "PRECIO COSTO NEGATIVO", 0.0, "Costo negativo. Se ajustó a 0.")
-        elif pd.isna(df_con_igv.at[i, col_pcost]) or str(df_con_igv.at[i, col_pcost]).strip() == "":  # Vacío
+        elif pd.isna(df_con_igv.at[i, col_pcost]) or str(df_con_igv.at[i, col_pcost]).strip() == "":
             ok = False
             corrected.at[i, col_pcost] = 0.0
             push_error(i, codigo, col_pcost, "", "PRECIO COSTO VACÍO", 0.0, "Costo vacío. Se ajustó a 0.")
-        # Si es número válido (0.1, 0.50, 10.5, etc.), se MANTIENE - NO HACER NADA
 
-        # ===== REGLAS CORREGIDAS PARA PRECIO VENTA =====
-        if pv < 0:  # Negativo
+        # ===== REGLAS PARA PRECIO VENTA =====
+        if pv < 0:
             ok = False
             corrected.at[i, col_pventa] = 1.0
             push_error(i, codigo, col_pventa, pv, "PRECIO VENTA NEGATIVO", 1.0, "Venta negativa. Se ajustó a 1.")
-        elif pd.isna(df_con_igv.at[i, col_pventa]) or str(df_con_igv.at[i, col_pventa]).strip() == "":  # Vacío
+        elif pd.isna(df_con_igv.at[i, col_pventa]) or str(df_con_igv.at[i, col_pventa]).strip() == "":
             ok = False
             corrected.at[i, col_pventa] = 1.0
             push_error(i, codigo, col_pventa, "", "PRECIO VENTA VACÍO", 1.0, "Venta vacía. Se ajustó a 1.")
         else:
-            # Verificar si es menor o igual al precio costo (usando valores corregidos)
             pc_corregido = float(corrected.at[i, col_pcost])
-            if pv <= pc_corregido:  # Menor o igual al costo
+            if pv <= pc_corregido:
                 ok = False
                 corrected.at[i, col_pventa] = 1.0
                 push_error(i, codigo, col_pventa, pv, f"PRECIO VENTA ({pv}) <= PRECIO COSTO ({pc_corregido})", 1.0, "Venta debe ser mayor que costo. Se ajustó a 1.")
-            # Si es mayor que el costo y positivo, se MANTIENE (0.1, 0.50, etc.) - NO HACER NADA
 
         ok_mask.append(ok)
 
@@ -477,69 +462,70 @@ def normalize_excel_bytes(
         if ROW_ID_COL in dfx.columns:
             dfx.drop(columns=[ROW_ID_COL], inplace=True)
 
-    final_df = pd.concat([productos_ok, productos_corregidos], ignore_index=True)
-
-    # Plantilla API - CON EL MISMO ORDEN DE SIEMPRE
-    codigo_padre_default = ""
-    codigo_alterno_default = ""
-    r_lista1_default = "0-0-0"
-    w_tienda1_default = final_df[col_stock] if col_stock else 0
-
+    # ===== PLANTILLA API CON EL FORMATO EXACTO =====
+    # Usamos 'corrected' que tiene los datos con las correcciones aplicadas
+    df_final = corrected.copy()
+    
+    # Valores por defecto
+    rango_precio_default = "0-0-0"
+    tax_cost_percent_default = 18
+    
     # Usar el nombre de la tienda para la columna
-    nombre_columna_tienda = f"W-{tienda_nombre}"
+    nombre_columna_tienda = f"w_{tienda_nombre}"
+    
+    # Usar el warehouse_id si se proporcionó
+   
 
-    plantilla_api = pd.DataFrame(
-        {
-            "Nombre": final_df[col_nombre] if col_nombre else "",
-            "Descripcion": final_df[col_desc] if col_desc else "",
-            "codigo padre": final_df[col_codigo_padre] if col_codigo_padre else codigo_padre_default,
-            "codigo": final_df[col_codigo] if col_codigo else "",
-            "Codigo alterno": final_df[col_codigo_alterno] if col_codigo_alterno else codigo_alterno_default,
-            "Categoria": final_df[col_cat],
-            "stock": final_df[col_stock],
-            "stock minimo": final_df[col_stock_min] if col_stock_min else "",
-            "precio costo": final_df[col_pcost],
-            "precio venta": final_df[col_pventa],
-            "porcentaje costo": final_df[col_porcentaje] if col_porcentaje else 18.0,
-            "R-Lista1": r_lista1_default,
-            "unidad": final_df[col_unidad] if col_unidad else "",
-            "Marca": final_df[col_marca] if col_marca else "S/M",
-            "Modelo": final_df[col_modelo] if col_modelo else "S/M",
-            "Almacenable": final_df[col_almacenable] if col_almacenable else "SI",
-            nombre_columna_tienda: w_tienda1_default,
-        }
-    )
-
-    # Lista de columnas en orden exacto
+    valor_warehouse = df_final[col_stock] if col_stock and col_stock in df_final.columns else 0
+    
+    # Crear DataFrame con el formato exacto
+    plantilla_api = pd.DataFrame()
+    
+    # Asignar cada columna con validación de existencia
+    plantilla_api["name"] = df_final[col_nombre] if col_nombre and col_nombre in df_final.columns else pd.Series([""] * len(df_final))
+    plantilla_api["description"] = df_final[col_desc] if col_desc and col_desc in df_final.columns else pd.Series([""] * len(df_final))
+    plantilla_api["parent_code"] = df_final[col_codigo_padre] if col_codigo_padre and col_codigo_padre in df_final.columns else pd.Series([""] * len(df_final))
+    plantilla_api["code"] = df_final[col_codigo] if col_codigo and col_codigo in df_final.columns else pd.Series([""] * len(df_final))
+    plantilla_api["alt_codes"] = df_final[col_codigo_alterno] if col_codigo_alterno and col_codigo_alterno in df_final.columns else pd.Series([""] * len(df_final))
+    plantilla_api["category_name"] = df_final[col_cat] if col_cat and col_cat in df_final.columns else pd.Series(["SIN CATEGORIA"] * len(df_final))
+    plantilla_api["stock"] = df_final[col_stock] if col_stock and col_stock in df_final.columns else pd.Series([0] * len(df_final))
+    plantilla_api["stock_min"] = df_final[col_stock_min] if col_stock_min and col_stock_min in df_final.columns else pd.Series([0] * len(df_final))
+    plantilla_api["cost"] = df_final[col_pcost] if col_pcost and col_pcost in df_final.columns else pd.Series([0] * len(df_final))
+    plantilla_api["price"] = df_final[col_pventa] if col_pventa and col_pventa in df_final.columns else pd.Series([1] * len(df_final))
+    plantilla_api["tax_cost_percent"] = tax_cost_percent_default
+    plantilla_api["rango_precio_1"] = rango_precio_default
+    plantilla_api["measure_unit_name"] = df_final[col_unidad] if col_unidad and col_unidad in df_final.columns else pd.Series(["UNIDAD"] * len(df_final))
+    plantilla_api["brand_name"] = df_final[col_marca] if col_marca and col_marca in df_final.columns else pd.Series(["S/M"] * len(df_final))
+    plantilla_api["model"] = df_final[col_modelo] if col_modelo and col_modelo in df_final.columns else pd.Series(["S/M"] * len(df_final))
+    plantilla_api["storable"] = df_final[col_almacenable] if col_almacenable and col_almacenable in df_final.columns else pd.Series(["SI"] * len(df_final))
+    plantilla_api[nombre_columna_tienda] = valor_warehouse
+    plantilla_api["precio_venta_1"] = df_final[col_pventa] if col_pventa and col_pventa in df_final.columns else pd.Series([1] * len(df_final))
+    
+    # Orden exacto de columnas
     columnas_ordenadas = [
-        "Nombre",
-        "Descripcion",
-        "codigo padre",
-        "codigo",
-        "Codigo alterno",
-        "Categoria",
-        "stock",
-        "stock minimo",
-        "precio costo",
-        "precio venta",
-        "porcentaje costo",
-        "R-Lista1",
-        "unidad",
-        "Marca",
-        "Modelo",
-        "Almacenable",
-        nombre_columna_tienda,
+        "name", "description", "parent_code", "code", "alt_codes",
+        "category_name", "stock", "stock_min", "cost", "price",
+        "tax_cost_percent", "rango_precio_1", "measure_unit_name",
+        "brand_name", "model", "storable", nombre_columna_tienda, "precio_venta_1"
     ]
     
     plantilla_api = plantilla_api[columnas_ordenadas]
 
+    # ===== EXPORTACIÓN SEGÚN EL CASO =====
     out = io.BytesIO()
     with pd.ExcelWriter(out, engine="openpyxl") as w:
-        errores_df.to_excel(w, index=False, sheet_name="Errores_Detectados")
-        # codigos_df.to_excel(w, index=False, sheet_name="Códigos_Procesados")
-        productos_ok.to_excel(w, index=False, sheet_name="Productos_OK")
-        productos_corregidos.to_excel(w, index=False, sheet_name="Productos_Corregidos")
-        plantilla_api.to_excel(w, index=False, sheet_name="productos")
+        if selected_row_ids is not None and len(selected_row_ids) > 0:
+            # ✅ CASO 1: Hay selección de filas - Exportar SOLO productos
+            print(f"📦 [BACKEND] Exportando SOLO hoja productos con {len(plantilla_api)} filas")
+            plantilla_api.to_excel(w, index=False, sheet_name="productos")
+        else:
+            # ✅ CASO 2: No hay selección - Exportar todas las hojas (QA completo)
+            print("📦 [BACKEND] Exportando todas las hojas (QA completo)")
+            errores_df.to_excel(w, index=False, sheet_name="Errores_Detectados")
+            codigos_df.to_excel(w, index=False, sheet_name="Códigos_Procesados")
+            productos_ok.to_excel(w, index=False, sheet_name="Productos_OK")
+            productos_corregidos.to_excel(w, index=False, sheet_name="Productos_Corregidos")
+            plantilla_api.to_excel(w, index=False, sheet_name="productos")
 
     stats = {
         "rows_before": int(before_rows),
@@ -547,7 +533,9 @@ def normalize_excel_bytes(
         "rows_corrected": int(len(productos_corregidos)),
         "errors_count": int(len(errores_df)),
         "codes_fixed": int(codes_fixed),
-        "codigos_info": codigos_info,  # Para frontend
+        "codigos_info": codigos_info,
+        "warehouse_id": warehouse_id,
+        "selected_count": len(selected_row_ids) if selected_row_ids else 0,
     }
 
     return out.getvalue(), stats
