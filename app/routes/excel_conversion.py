@@ -40,7 +40,6 @@ def _parse_selected_row_ids_csv(selected_row_ids: str | None) -> set[int]:
 async def convertir_excel(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    apply_igv_cost: bool = Query(default=True, description="Aplicar IGV a precio de costo"),
     apply_igv_sale: bool = Query(default=True, description="Aplicar IGV a precio de venta"),
     is_selva: bool = Query(default=False, description="Modo selva (exonerado de IGV)"),
     tienda_nombre: str = Query(default="Tienda1", description="Nombre de la tienda para columna W-TIENDA1"),
@@ -59,7 +58,6 @@ async def convertir_excel(
         excel_bytes, stats = generar_excel_conversion_bytes(
             input_path=input_name,
             selected_row_ids=selected_set,
-            apply_igv_cost=apply_igv_cost,
             apply_igv_sale=apply_igv_sale,
             is_selva=is_selva,
             tienda_nombre=tienda_nombre,

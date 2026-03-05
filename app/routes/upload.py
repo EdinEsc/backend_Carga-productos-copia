@@ -97,7 +97,6 @@ async def analyze_excel(
 @router.post("/normalize")
 async def normalize_excel(
     upload_id: str = Query(...),
-    apply_igv_cost: bool = Query(default=False, description="Aplicar IGV a precio de costo"),
     apply_igv_sale: bool = Query(default=False, description="Aplicar IGV a precio de venta"),
     tienda_nombre: str = Query(default="Tienda1", description="Nombre de la tienda para columna W-TIENDA1"),
     warehouse_id: Optional[int] = Query(default=None, description="ID de la tienda"),
@@ -116,7 +115,6 @@ async def normalize_excel(
             excel_bytes=content,
             round_numeric=round_numeric,
             selected_row_ids=selected_row_ids,
-            apply_igv_cost=apply_igv_cost,
             apply_igv_sale=apply_igv_sale,
             tienda_nombre=tienda_nombre,
             warehouse_id=warehouse_id,
